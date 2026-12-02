@@ -89,6 +89,18 @@ A real dataset will be used and implemented for validation.
 - **Distributed:** results consistent with the serial baseline at any rank count.
 - **Reproducibility caveat:** floating-point addition isn't associative, so `Allreduce` sums partials in a rank-dependent order. Results won't be bit-identical across `P`, and iteration counts may differ slightly. Expected behavior (worth measuring and discussing rather than suppressing).
 
+Distributed correctness check (`scripts/check_mpi.py`, `n = 500`, `d = 20`, `cond = 10`, `λ = 1e-2`, tolerance `1e-10`):
+
+| P | iterations (all solvers) | ‖w_dist − w_serial‖ / ‖w_serial‖ | split vs dist | pipelined vs dist |
+|---|--------------------------|-----------------------------------|---------------|-------------------|
+| 1 | 20 | 0       | 0 | 9.0e-13 |
+| 2 | 20 | 2.1e-12 | 0 | 5.5e-13 |
+| 3 | 20 | 7.4e-13 | 0 | 3.7e-13 |
+| 4 | 20 | 1.2e-12 | 0 | 1.1e-12 |
+| 8 | 20 | 1.2e-12 | 0 | 7.4e-13 |
+
+All four solvers agree to about `1e-12` at every rank count. Iteration counts equal `d = 20`, the finite-termination bound, so the solution differences, not the counts, are the evidence of consistency.
+
 ## Implementation notes
 
 - Use the uppercase `mpi4py` buffer API (`Allreduce`, `Iallreduce`) on NumPy arrays. The lowercase pickle-based calls are far slower and would corrupt timings.
