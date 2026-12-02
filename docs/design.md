@@ -603,3 +603,46 @@ Falsification:
 - If `apply_Minv` at `P = 32` stays above 0.85 ms per iteration in shared mode (less than about 20% improvement), the capacity explanation is not supported. The per-rank times then separate the alternatives: if ranks on socket 1 (odd CPUs) are slow and ranks on socket 0 are fast, the gain is being lost to cross-socket reads, and one copy per socket is the next step. If all ranks are slow, the limit is memory bandwidth, not L3 capacity.
 - If setup in shared mode is more than 15% slower than root mode, the window synchronization costs more than expected.
 - If item 5 holds but item 6 does not, sharing `R` helps, but the remaining replicated work (setup and the solves themselves) still sets a floor near `P = 16` at this size.
+
+#### Result
+
+Data: `results/final/precond_shared_r_carc_4361467.jsonl`, `…_4361468.jsonl`, `…_4361469.jsonl`. Hopper, all three jobs on node `hopper001`. The three modes ran back to back at each `P` within each job. Values are medians across the three jobs, which agree within about 2%. All 54 runs converged in 58 iterations with identical counts on every rank.
+
+`n = 50,000`, `d = 500` (times in ms):
+
+| P  | total, replicated | total, root | total, shared | `apply_Minv` per iteration, replicated | root  | shared |
+|----|-------------------|-------------|---------------|----------------------------------------|-------|--------|
+| 1  | 1830              | 1830        | 1835          | 0.457                                  | 0.456 | 0.457  |
+| 2  | 953               | 948         | 950           | 0.477                                  | 0.501 | 0.537  |
+| 4  | 517               | 510         | 514           | 0.515                                  | 0.579 | 0.523  |
+| 8  | 307               | 306         | 304           | 0.604                                  | 0.616 | 0.606  |
+| 16 | 225               | 224         | 218           | 0.599                                  | 0.602 | 0.620  |
+| 32 | 257               | 241         | 208           | 0.989                                  | 1.071 | 0.710  |
+
+**1. Iterations: confirmed.** 58 in every mode at every `P`.
+
+**2. Setup within 10% of root mode: confirmed.** Shared minus root: +9.6%, +7.1%, +7.8%, +3.3%, −0.7%, −4.0% for `P = 1` to `32`. The small extra cost at low `P` comes from the QR step, which in shared mode includes copying `R` into the shared window.
+
+**3. `apply_Minv` at `P = 32` at most 0.70 ms per iteration: refuted narrowly.** The median of the per-rank maximum is 0.710 ms (per-rank means 0.700 ms on socket 0 and 0.697 ms on socket 1). It falls from 1.07 ms in root mode (−34%), and the rise from `P = 16` to `P = 32` drops from +78% (root) to +15% (shared).
+
+**4. `apply_Minv` at `P ≤ 16` no more than 10% slower than root: confirmed.** The largest difference is +7.2%, at `P = 2`.
+
+**5. Total at `P = 32` at least 8% faster than both other modes: confirmed.** 208 ms, against 241 ms in root mode (−14%) and 257 ms replicated (−19%). The prediction was about 220 ms.
+
+**6. The floor: confirmed, by the rule set in advance.** Shared mode is faster at `P = 32` than at `P = 16` in all three jobs (208.3 vs 217.7, 208.3 vs 218.4, 212.3 vs 213.3 ms). In the third job the margin is 1 ms.
+
+**Cross-socket reads: no measurable cost.** At `P = 32` in shared mode, `apply_Minv` averages 0.700 ms per iteration on even ranks (socket 0, where `R` is allocated) and 0.697 ms on odd ranks (socket 1). Each socket's L3 caches its own copy of the lines it reads, so a single copy per node is enough.
+
+**Observation: the operator also gets faster.** At `P = 32`, operator compute per iteration is 1.92 ms in shared mode against 2.08–2.09 ms in the other modes (−8%), and −5% at `P = 16`. Of the 30 ms saved in the solve at `P = 32`, about 21 ms comes from `apply_Minv` and about 9 ms from the operator. A plausible explanation is that removing 16 private copies of `R` per socket leaves more L3 and memory bandwidth for streaming `X`. This has not been tested.
+
+**What this shows about the cache explanation.** Only the storage of `R` changed, and most of the jump at `P = 32` disappeared on both sockets. Together with the `d = 300` result, two different experiments point the same way. However, a single shared copy reduces both `R`'s L3 footprint and the total memory traffic for reading it, so capacity and bandwidth are not fully separated. The result is strongly consistent with an L3 capacity limit, separating the two would require hardware counters (last-level cache misses).
+
+**Conclusion.** Best total time at `n = 50,000`:
+
+| configuration                    | best total (ms) | at `P` |
+|----------------------------------|-----------------|--------|
+| replicated QR and `R`            | 225             | 16     |
+| root QR, private `R` per rank    | 224             | 16     |
+| root QR, one shared `R` per node | 208             | 32     |
+
+Removing the replicated QR and then the replicated `R` moves the best configuration from `P = 16` to `P = 32` and lowers the best time by 7%. Work replicated on every rank is cheap in flops but not in shared cache and bandwidth. On this hardware, the fix is to share the data, not to divide the work.
