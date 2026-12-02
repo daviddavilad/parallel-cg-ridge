@@ -37,12 +37,6 @@ start, stop = row_partition(n, comm)
 X_local = X[start:stop]
 y_local = y[start:stop]
 
-print(
-    f"rank {rank}/{size}: "
-    f"rows [{start}, {stop}), "
-    f"X_local.shape={X_local.shape}"
-)
-
 # Distributed operator and distributed RHS
 apply_A_dist, timings = make_distributed_ridge_operator(
     X_local, 
@@ -92,32 +86,44 @@ if rank == 0:
         maxiter=100,
     )
 
-    # Check that the distributed and serial solutions are close
-    assert conv_dist
-    assert conv_serial
+    # Verify all four solvers have converged.
+    assert conv_dist and conv_serial and conv_split and conv_pipe, (
+        f"Convergence failure: dist={conv_dist}, serial={conv_serial}, "
+        f"split={conv_split}, pipe={conv_pipe}"
+    )
 
-    print()
-    print("MPI ranks:", size)
-    print("distributed iterations:", iters_dist)
-    print("serial iterations:", iters_serial)
-    print(
-        "solution difference:",
-        np.linalg.norm(w_dist - w_serial),
+    # Reduction order can shift the CG stopping iteration by one.
+    assert abs(iters_dist - iters_serial) <= 1, (
+        f"Iteration mismatch: dist={iters_dist}, serial={iters_serial}"
     )
-    print(
-        "rhs difference:",
-        np.linalg.norm(b_dist - b_serial),
+
+    rel_dist_serial = (
+        np.linalg.norm(w_dist - w_serial) / np.linalg.norm(w_serial)
     )
-    print("distributed residual:", res_dist)
-    print("serial residual:", res_serial)
-    print("compute time:", timings["compute"])
-    print("comm time:", timings["comm"])
-    print("operator calls:", timings["calls"])
-    print("split iterations:", iters_split)
-    print("split vs distributed:", np.linalg.norm(w_split - w_dist))
-    print("split compute:", split_timings["compute"])
-    print("split comm:", split_timings["comm"])
-    print("split calls:", split_timings["calls"])
-    print("pipelined iterations:", iters_pipe)
-    print("pipelined converged:", conv_pipe)
-    print("pipelined vs distributed:", np.linalg.norm(w_pipe - w_dist))
+    rel_split_dist = (
+        np.linalg.norm(w_split - w_dist) / np.linalg.norm(w_dist)
+    )
+    rel_pipe_dist = (
+        np.linalg.norm(w_pipe - w_dist) / np.linalg.norm(w_dist)
+    )
+
+    assert rel_dist_serial < 1e-8, (
+        f"Distributed vs serial relative difference: {rel_dist_serial:.3e}"
+    )
+    assert rel_split_dist < 1e-8, (
+        f"Split vs distributed relative difference: {rel_split_dist:.3e}"
+    )
+    # Pipelined CG has longer recurrences and can accumulate more rounding
+    # error; use a looser tolerance than for standard CG.
+    assert rel_pipe_dist < 1e-6, (
+        f"Pipelined vs distributed relative difference: {rel_pipe_dist:.3e}"
+    )
+
+    print(
+        f"P={size}: "
+        f"iters dist={iters_dist} serial={iters_serial} "
+        f"split={iters_split} pipe={iters_pipe} | "
+        f"rel diff dist-serial={rel_dist_serial:.1e} "
+        f"split-dist={rel_split_dist:.1e} "
+        f"pipe-dist={rel_pipe_dist:.1e} | PASS"
+    )
