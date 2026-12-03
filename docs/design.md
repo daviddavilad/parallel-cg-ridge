@@ -65,7 +65,7 @@ Both reduce communication cost, but in different ways, and only pipelined CG fit
 
 **Pipelined CG** hides a single global reduction by issuing it non-blocking (`Iallreduce`) and overlapping it with the operator application. That matches this structure directly: one reduction per iteration, with local work (`X_r · p`) available to overlap it against.
 
-Costs / Caveats: extra vector work per iteration, and reduced numerical stability from the reformulated recurrences. Therefore, the implementation will follow the stable variants of Cools et al. (2019), and will monitor both the recursive residual and the true `‖b − Aw‖`.
+Costs / Caveats: extra vector work per iteration, and reduced numerical stability from the reformulated recurrences. The implementation follows Algorithm 3 of Ghysels & Vanroose (2014), adapted to this operator, and stops on the recursively updated residual. Cools et al. (2019) propose more stable recurrences. On the well-conditioned correctness problem, pipelined and standard CG agree to about `1e-12`, so the stability issue did not arise in these tests.
 
 *(Terminology: "asynchronous CG" sometimes refers to this family, but also to chaotic relaxation, where processes never synchronize. Define the term explicitly in the report.)*
 
@@ -77,15 +77,15 @@ Synthetic data is primary for the scaling and conditioning experiments because t
 - Iteration count can be **held fixed across rank counts**, isolating parallel cost in strong scaling rather than confounding it with convergence differences.
 - Problem size dials to whatever makes distributed memory meaningful.
 
-`X` is generated **on the fly, per rank, from a deterministic seed** (each rank builds its own row block locally). This eliminates data I/O, which would otherwise become the very bottleneck the study aims to measure.
+Rank 0 generates `X` (and the sketch, when used) from a fixed seed and distributes row blocks with `Scatterv`. Generating per rank was the original plan, but every rank building the full matrix exhausted node memory at `P = 32`. Generating once and scattering avoids that and keeps the data identical across rank counts. Generation and distribution happen before timing starts, so they do not affect the measurements, and no data is read from disk.
 
-A ground-truth `w*` is planted (`y = Xw* + noise`), so recovery of `w*` checks correctness against the regression problem itself, independent of the residual norm.
+A ground-truth `w*` is planted (`y = Xw* + noise`) so the problem has a known underlying model. Correctness is checked against a direct solve rather than against `w*`, since with noise and `λ > 0` the ridge solution differs from `w*`.
 
 A real dataset will be used and implemented for validation.
 
 ## Correctness strategy
 
-- **Serial:** direct solve of the normal equations (Cholesky) on a small problem, plus SciPy's `cg`.
+- **Serial:** comparison with a direct solve of the normal equations (`np.linalg.solve`) on a small problem (`tests/test_cg.py`).
 - **Distributed:** results consistent with the serial baseline at any rank count.
 - **Reproducibility caveat:** floating-point addition isn't associative, so `Allreduce` sums partials in a rank-dependent order. Results won't be bit-identical across `P`, and iteration counts may differ slightly. Expected behavior (worth measuring and discussing rather than suppressing).
 
