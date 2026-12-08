@@ -1,2 +1,1 @@
-def main() -> None:
-    print("Hello from parallel-cg-ridge!")
+"""Matrix-free distributed conjugate gradient for ridge regression."""

@@ -1,7 +1,7 @@
 [project]
 name = "parallel-cg-ridge"
 version = "0.1.0"
-description = "Add your description here"
+description = "Matrix-free distributed CG for ridge regression with MPI scaling studies"
 readme = "README.md"
 authors = [
     { name = "David Davila", email = "daviddavilacorraliza@gmail.com" }
@@ -13,9 +13,6 @@ dependencies = [
     "numpy>=2.5.2",
     "scipy>=1.18.1",
 ]
-
-[project.scripts]
-parallel-cg-ridge = "parallel_cg_ridge:main"
 
 [build-system]
 requires = ["uv_build>=0.12.5,<0.13.0"]
