@@ -1,0 +1,523 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath, amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+\usepackage{caption}
+\captionsetup{font=small, labelfont=bf}
+
+\graphicspath{{../figures/}}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\title{Parallel Matrix-Free Conjugate Gradient\\for Large-Scale Ridge Regression}
+\author{David D\'avila\\[2pt]\small MATH/CS 471, Fall 2026, University of New Mexico}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We implement the conjugate gradient (CG) method as matrix-free, distributed-memory solver for ridge regression and we study how it scales on the CARC Hopper cluster. The data matrix is divided by rows, so each iteration requires exactly one global reduction. We attempt to find the point where this reduction becomes the limiting cost and whether pipelined CG, which overlaps the reduction with computation, is able to shift that point and extend strong scaling. On a single 32-core node, communication never exceeded 6\% of the time per iteration. We found that scaling was instead limited by shared memory bandwidth, and pipelined CG was slower than standard CG in all 54 paired comparisons.
+
+Because each iteration costs one reduction, we also reduced the iteration count directly with a sketch-and-precondition method. A sparse sign sketch with a single nonzero ($\zeta = 1$) per column cut iterations $77\times$ at $\lambda = 0$ and cost $15\times$ less to set up. Additionally, this sketch matched a Gaussian to within $0.2\%$ in preconditioned condition number.
+
+In the distributed version, work replicated on every rank set a floor on strong scaling. Storing one copy of the preconditioner's triangular factor per node removed it, which moved the fastest configuration from 16 to 32 ranks.
+
+We report every experiment in the repository with a prediction before running the measurements on CARC.
+\end{abstract}
+
+\section{Introduction}
+Ridge regression estimates a weight vector $w \in \R^d$ from data $X \in \R^{n \times d}$ and targets $y \in \R^n$ by minimizing $\|Xw - y\|_2^2 + \lambda\|w\|_2^2$ \cite{hoerl1970}.
+Its minimizer solves the normal equations
+\begin{equation}
+  A w = b, \qquad A = X^\top X + \lambda I, \qquad b = X^\top y,
+  \label{eq:normal}
+\end{equation}
+where $A$ is symmetric positive definite for $\lambda > 0$ (and for $\lambda = 0$ when $X$ has full column rank).
+Conjugate gradient \cite{hestenes1952} is the natural Krylov method for such systems, and it is at the same time an optimization method: it minimizes the quadratic $\tfrac12 w^\top A w - b^\top w$.
+
+\paragraph{Research question.}
+Our research question was: \emph{as the number of MPI processes grows, when does communication become the main limiting factor for performance, and can a communication-reducing variant of CG (pipelined CG) improve strong scaling?}
+
+\paragraph{Answer in brief.}
+On this hardware, communication never became the limiting factor. In this case, shared memory bandwidth was instead the limiting factor, and so pipelined CG had no communication worth hiding. The same lesson reappeared, in a different form, when we added a preconditioner: work that every rank repeats is cheap in floating-point operations but not in shared cache and memory bandwidth. This is the main takeaway of the project. 
+
+A natural follow-up question for the reader is whether this effect happens similarly on a different hardware, like the CARC Easley cluster for example. We leave this as a future experiment.
+
+\paragraph{Contributions.}
+\begin{enumerate}[nosep]
+  \item A serial matrix-free CG solver, verified against a direct solve (Section~\ref{sec:correctness}).
+  \item A distributed MPI implementation whose solutions agree with the serial solver to about $10^{-12}$ at every rank count tested (Section~\ref{sec:correctness}).
+  \item Strong- and weak-scaling studies on CARC with a computation-versus-communication breakdown (Sections~\ref{sec:strong}-\ref{sec:weak}).
+  \item A comparison of standard and pipelined CG (Section~\ref{sec:pipelined}).
+  \item An analysis of how $\lambda$ controls conditioning and iteration count (Section~\ref{sec:lambda}).
+  \item Beyond the proposal: sketch-based preconditioning, serial and distributed, including a diagnosis and fix of a scaling floor caused by replicated work (Sections~\ref{sec:precond}-\ref{sec:distprecond}).
+\end{enumerate}
+
+\paragraph{Novel contributions.}
+We leave these as future work, to be continued after the semester.
+
+\section{Background}
+
+\subsection{Conjugate gradient and conditioning}
+
+For an SPD matrix $A$ with condition number $\kappa(A) = \lambda_{\max}(A)/\lambda_{\min}(A)$, the classical bound on the $A$-norm error after $k$ CG iterations is
+\begin{equation}
+  \frac{\|e_k\|_A}{\|e_0\|_A} \le 2\left(\frac{\sqrt{\kappa}-1}{\sqrt{\kappa}+1}\right)^k,
+\end{equation}
+so reaching a relative tolerance $\varepsilon$ takes roughly $\tfrac12\sqrt{\kappa}\,\ln(2/\varepsilon)$ iterations \cite{saad2003}.
+For ridge regression, if the squared singular values of $X$ range over $[\sigma^2_{\min}, \sigma^2_{\max}]$, then
+\begin{equation}
+  \kappa(A) = \frac{\sigma^2_{\max} + \lambda}{\sigma^2_{\min} + \lambda},
+  \label{eq:kappa}
+\end{equation}
+so $\lambda$ controls the conditioning directly: for $\lambda \gg \sigma^2_{\min}$, $\kappa(A) \approx \sigma^2_{\max}/\lambda$, and for $\lambda \ll \sigma^2_{\min}$ the regularization has no effect.
+
+This is an important result. In exact arithmetic CG terminates in at most $d$ iterations. In floating point, rounding destroys the $A$-orthogonality of the search directions. Greenbaum showed that finite-precision CG behaves like exact CG applied to a larger matrix whose eigenvalues cluster around those of $A$, so its convergence is governed by conditioning rather than dimension \cite{greenbaum1989}.
+
+\subsection{Pipelined CG}
+
+Pipelined CG \cite{ghysels2014} rearranges the CG recurrences so that the global reduction for the inner products can be issued non-blocking and overlapped with the next operator application. Importantly, pipelined CG hides the latency of one reduction per iteration at the cost of extra vector updates, one extra operator application, and recurrences that accumulate rounding error differently \cite{cools2019}.
+
+The s-step family \cite{chronopoulos1989} avoids communication by a different mechanism, a matrix-powers kernel that exploits sparsity and locality in $A$. Since $A = X^\top X + \lambda I$ is dense and its cost is a global reduction rather than a neighbor exchange, we did not implement it.
+
+\subsection{Sketch-and-precondition}
+\label{sec:sketchbg}
+
+Sketch-and-precondition methods \cite{rokhlin2008, avron2010, meng2014} build a preconditioner from a random compression of $X$.
+Let $S \in \R^{s \times n}$ be a random sketching matrix with $d \le s \ll n$.
+We compute the triangular factor of a QR factorization of the stacked matrix
+\begin{equation}
+  \begin{bmatrix} SX \\ \sqrt{\lambda}\, I_d \end{bmatrix} = Q R, \qquad R \in \R^{d \times d},
+  \label{eq:sketchqr}
+\end{equation}
+and precondition CG with $M = R^\top R = (SX)^\top(SX) + \lambda I \approx A$.
+Applying $M^{-1}$ costs two triangular solves with $R$.
+We use two kinds of sketch:
+\begin{itemize}[nosep]
+  \item \textbf{Gaussian sketch:} the entries of $S$ are independent $\mathcal N(0, 1/s)$.
+  \item \textbf{Sparse sign sketch:} each column of $S$ has exactly $\zeta$ nonzeros, placed in $\zeta$ distinct rows chosen uniformly at random, each equal to $\pm 1/\sqrt{\zeta}$ with independent random signs. The case $\zeta = 1$ is CountSketch \cite{clarkson2017}. Forming $SX$ costs $O(\zeta n d)$ instead of $O(snd)$.
+\end{itemize}
+Throughout, $s$ is the sketch size, $\zeta$ the number of nonzeros per column, and $d$ the number of features.
+For a Gaussian sketch, the singular values of $S$ restricted to the column space of $X$ lie roughly in $[1-\sqrt{d/s},\, 1+\sqrt{d/s}]$, which gives the estimate
+\begin{equation}
+  \kappa(M^{-1}A) \approx \left(\frac{1+\sqrt{d/s}}{1-\sqrt{d/s}}\right)^2,
+  \label{eq:kappapre}
+\end{equation}
+about 34 for $s = 2d$ and 9 for $s = 4d$, independent of $\kappa(A)$.
+Worst-case guarantees for sparse sketches require $\zeta$ to grow like $\log d$ and $s$ to exceed roughly $d\log d$ \cite{nelson2013}.
+
+\section{Methods}
+\subsection{Matrix-free operator}
+Forming $X^\top X$ costs $O(nd^2)$ and is unnecessary, since CG only needs products with $A$.
+We apply the operator by association,
+\begin{equation}
+  A p = X^\top (X p) + \lambda p,
+\end{equation}
+which costs about $4nd$ floating-point operations per application and no memory storage beyond $X$. The solver takes a callable that applies $A$, so the serial, distributed and preconditioned solvers share one implementation of the CG recurrence and differ only in the operator.
+
+\subsection{Data distribution and communication}
+$X$ is partitioned by rows: rank $r$ owns a contiguous block $X_r \in \R^{n_r \times d}$ with $n_r \approx n/P$, and the matching entries of $y$. The $d$-dimensional vectors ($w$, the residual, the search direction) are replicated on every rank. An operator application then does the following
+\begin{equation}
+  u_r = X_r p \quad\text{(local)}, \qquad q_r = X_r^\top u_r \quad\text{(local)}, \qquad A p = \sum_{r} q_r + \lambda p \quad\text{(one \code{Allreduce} of $d$ doubles)}.
+\end{equation}
+Two consequences follow from this that affect the whole study. First, the CG inner products are computed on replicated vectors and require no communication. Secondly, the only global reduction sits inside the operator, and every later quantity in the iteration depends on its result. Partitioning the features as well would be natural if $d$ were comparable to $n$. However, for $n \gg d$, replicating $d$-vectors is cheaper and simpler. We leave this experiment with $n \approx d$ as future work.
+
+\subsection{Computational and communication cost}
+Per iteration and per rank, the computation costs about $4nd/P$ operations and the communication is one reduction of $d$ doubles, which a tree-based collective completes in time
+\begin{equation}
+  T_{\mathrm{iter}}(P) \approx \gamma\,\frac{4nd}{P} + (\alpha + 8\beta d)\log_2 P,
+\end{equation}
+where $\gamma$ is the time per operation, $\alpha$ the message latency and $\beta$ the time per byte. The model predicts a U-shaped runtime curve: compute shrinks as $1/P$ while the reduction grows as $\log P$, and their crossover locates the point where communication starts to dominate. The full derivation is in \code{docs/derivations/05-cost-model.md}.
+
+\subsection{Synthetic test problems}
+We generate $X = U\Sigma V^\top$ with $U$ and $V$ orthonormal (from QR factorizations of Gaussian matrices) and singular values geometrically spaced from $1$ down to $1/\sqrt{\mathrm{cond}}$, so that $\kappa(X^\top X) = \mathrm{cond}$ exactly, $\sigma^2_{\max} = 1$ and $\sigma^2_{\min} = 1/\mathrm{cond}$. A planted weight vector gives $y = Xw_\star + \text{noise}$. Controlling the spectrum makes the relation between $\lambda$, conditioning and iteration count directly testable, and keeps iteration counts fixed across rank counts in the scaling studies. Because $U$ is Haar-distributed, the row leverage of $X$ is spread evenly. This is the most favorable case for sparse sketches, a limitation we will return to in Section~\ref{sec:limitations}.
+
+Rank 0 generates $X$ (and the sketch, when used) from a fixed seed and distributes row blocks with \code{Scatterv}. Generating the full matrix on every rank, the original plan, exhausted node memory at $P = 32$. Generation and distribution happen before timing starts.
+
+\subsection{Distributed sketch preconditioner}
+\label{sec:distmethod}
+
+Partitioning the columns of $S$ to match the rows of $X$, $S = [S_1 \mid \cdots \mid S_P]$, gives
+\begin{equation}
+  SX = \sum_r S_r X_r .
+\end{equation}
+Each rank forms $S_r X_r$ locally and a reduction assembles $SX$. Rank 0 draws the global sketch once and scatters the positions and signs alongside $X$, so the sketch, and therefore the iteration count, is identical at every $P$. We use sparse sketches only: a Gaussian $S_r$ is twice the size of $X_r$ at $s = 2d$. We compare three ways to obtain $R$:
+\begin{itemize}[nosep]
+  \item \textbf{Replicated:} \code{Allreduce} of $SX$, then every rank factors~\eqref{eq:sketchqr} and keeps a private $R$.
+  \item \textbf{Root:} \code{Reduce} of $SX$ to rank 0, which factors and broadcasts $R$. Every rank keeps a private copy.
+  \item \textbf{Shared:} as root, but $R$ is stored once per node in an MPI shared-memory window,\footnote{Allocated with \code{MPI\_Win\_allocate\_shared}.} and every rank on the node reads that single copy.
+\end{itemize}
+In all three modes, applying $M^{-1}$ needs no communication, so preconditioned CG still performs exactly one reduction per iteration.
+
+\subsection{Hardware and methodology for measurements}
+We ran the experiments on CARC's Hopper cluster, which contains nodes with two 16-core Intel Xeon Gold 6226R sockets and 22.5\,MB of L3 cache per socket. For the software implementation, we used Python 3.13 with \code{mpi4py} and Open MPI 4.1.6, launched with \code{srun}. We followed the rules mentioned below:
+\begin{itemize}[nosep]
+  \item \textbf{One BLAS thread per rank.} Without it, every rank spawns a thread pool sized for the whole machine. On a desktop test this inflated runtime $10.8\times$.
+  \item \textbf{Rank pinning.} Rank $r$ is pinned to core $r$ with \code{os.sched\_setaffinity}, before the data is scattered so that each rank's block lives in its own socket's memory. Hopper numbers cores alternately across sockets, so this splits ranks evenly for any $P$. Without pinning, uneven placement produced bimodal timings at $P = 8$ and $16$, which resulted in noisy results.
+  \item \textbf{Repetition.} One warmup solve, then 5 timed repetitions per configuration (20 for the pipelined comparison). Each repetition records the maximum over ranks, and we report the median over repetitions. Each study was run as three independent jobs, and tables report medians over jobs. The jobs agreed within about 2\% throughout.
+  \item \textbf{Predictions first.} Before each experiment, we recorded a prediction into \code{docs/design.md} and committed it. Section~\ref{sec:discussion} lists every prediction and its outcome.
+\end{itemize}
+With $T(P)$ the wall time and $k(P)$ the iteration count on $P$ ranks, we report \emph{iteration-normalized} speedup and efficiency,
+\begin{equation}
+  S(P) = \frac{T(1)/k(1)}{T(P)/k(P)}, \qquad E(P) = \frac{S(P)}{P},
+\end{equation}
+so that a change of one iteration from a different summation order does not register as a change in speed. However, we observed that in practice $k(P)$ varied by at most one. For weak scaling, with constant work per rank, efficiency is $T(1)/T(P)$. The \code{Allreduce} timer measures time spent inside the call, which includes waiting for slower ranks to arrive.
+
+\section{Correctness}
+\label{sec:correctness}
+\paragraph{Serial.}
+On a problem with $n = 200$, $d = 20$, the matrix-free CG solution agrees with a direct solve of~\eqref{eq:normal} to a relative tolerance of $10^{-8}$ (\code{tests/test\_cg.py}).
+
+\paragraph{Distributed.}
+Table~\ref{tab:correct} compares standard distributed CG, the split (non-blocking) operator used by pipelined CG, and pipelined CG itself with the serial solver. All agree to about $10^{-12}$ at every rank count, far below the tolerance of $10^{-8}$ used in the check. The split and blocking operators agree exactly, because both sum the partial results in the same order. Differences from the serial solution come from the rank-dependent summation order of the reduction. Floating-point addition is not associative, so results are not bit-identical across $P$.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{rcccc}
+\toprule
+$P$ & iterations & $\|w_{\mathrm{dist}} - w_{\mathrm{serial}}\|/\|w_{\mathrm{serial}}\|$ & split vs.\ distributed & pipelined vs.\ distributed \\
+\midrule
+1 & 20 & 0                    & 0 & $9.0\times10^{-13}$ \\
+2 & 20 & $2.1\times10^{-12}$  & 0 & $5.5\times10^{-13}$ \\
+3 & 20 & $7.4\times10^{-13}$  & 0 & $3.7\times10^{-13}$ \\
+4 & 20 & $1.2\times10^{-12}$  & 0 & $1.1\times10^{-12}$ \\
+8 & 20 & $1.2\times10^{-12}$  & 0 & $7.4\times10^{-13}$ \\
+\bottomrule
+\end{tabular}
+\caption{Distributed correctness ($n = 500$, $d = 20$, $\mathrm{cond} = 10$, $\lambda = 10^{-2}$, tolerance $10^{-10}$). Iteration counts equal $d$, the finite-termination bound, so the solution differences, not the counts, are the evidence of consistency.}
+\label{tab:correct}
+\end{table}
+
+\paragraph{Distributed preconditioner.}
+For every QR mode, $\zeta \in \{1, 2\}$, $\lambda \in \{0, 10^{-3}\}$ and $P = 1$ to $4$, the distributed $M^{-1}r$ matches the serial preconditioner built from the same sketch to within $1.4\times10^{-15}$, and all ranks hold bitwise identical results (\code{scripts/check\_dist\_precond.py}). The shared mode was also tested with simulated multi-node groupings, so the path through several node leaders is exercised on one machine.
+
+\section{Results}
+\subsection{Strong scaling}
+\label{sec:strong}
+
+\paragraph{Prediction.}
+The cost model predicts near-ideal speedup at small $P$, degrading as the $\log P$ reduction grows relative to the shrinking $1/P$ compute.
+
+\paragraph{Result.}
+Figure~\ref{fig:speedup} and Table~\ref{tab:strong} show strong scaling on one node for $d = 200$.
+At $n = 500{,}000$, speedup is $15.3$ at $P = 32$ (efficiency $0.48$). Smaller problems scale better per rank, reaching $20$-$22$ at $n = 10{,}000$ and $50{,}000$.
+No U-shape appears: runtime keeps decreasing through $P = 32$.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=0.6\linewidth]{speedup.png}
+  \caption{Iteration-normalized strong-scaling speedup on one Hopper node, $d = 200$, $\lambda = 10^{-3}$, $\mathrm{cond} = 100$.}
+  \label{fig:speedup}
+\end{figure}
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{rrrrr}
+\toprule
+$P$ & nodes & wall time (s) & speedup & efficiency \\
+\midrule
+1  & 1 & 11.02 & 1.0  & 1.00 \\
+2  & 1 & 5.69  & 1.9  & 0.97 \\
+4  & 1 & 2.98  & 3.7  & 0.92 \\
+8  & 1 & 1.62  & 6.8  & 0.85 \\
+16 & 1 & 0.92  & 11.9 & 0.75 \\
+32 & 1 & 0.71  & 15.3 & 0.48 \\
+\midrule
+32 & 2 (16 per node) & 0.47 & 23.3 & 0.73 \\
+64 & 2 (32 per node) & 0.35 & 30.8 & 0.48 \\
+\bottomrule
+\end{tabular}
+\caption{Strong scaling at $n = 500{,}000$, $d = 200$. Single-node rows are medians of three jobs. Two-node rows are from one job.}
+\label{tab:strong}
+\end{table}
+
+The two-node rows show the cause. The same 32 ranks run $35\%$ faster when spread over two nodes (16 per node) than when packed onto one: the computation and the communication are identical, but each rank shares its node's memory bandwidth with half as many neighbors. The degradation at high $P$ on one node is therefore a memory-bandwidth effect, not a communication effect. This is expected for a dense matrix-vector product, which loads 8 bytes per 2 floating-point operations and is limited by bandwidth. A desktop study (8 cores, one memory controller) showed the same limit more restrictively: compute speedup saturated at about $2.9\times$.
+
+\subsection{Computation versus communication}
+\label{sec:breakdown}
+Figure~\ref{fig:breakdown} splits each iteration into operator computation, communication (including waiting) and the remaining vector updates, for both strong and weak scaling. Communication never exceeds 6\% of the time per iteration. This answers the research question for a single node: the reduction of $d$ doubles is never the limiting factor, and the cost model's assumption that computation scales as $1/P$ is incorrect. The communication share does not grow monotonically with $P$ (5\% at $P = 16$, 2\% at $P = 32$ in strong scaling), because the timer includes waiting time, which varies with load imbalance from run to run.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\linewidth]{breakdown.png}
+  \caption{Time per iteration split into operator computation, communication (including waiting for slower ranks) and other work, with the communication share above each bar. Components are taken from the rank with the largest computation-plus-communication time. Medians of three jobs are reported. Left: strong scaling, $n = 500{,}000$. Right: weak scaling, 15{,}625 rows per rank. $d = 200$.}
+  \label{fig:breakdown}
+\end{figure}
+
+\subsection{Weak scaling}
+\label{sec:weak}
+
+\paragraph{Prediction.}
+With 15{,}625 rows per rank ($n = 15{,}625\,P$), ideal weak scaling keeps runtime constant. We predicted a significant degradation, visible in the computation time rather than the communication time, because per-rank work is constant while memory bandwidth per rank falls.
+
+\paragraph{Result.}
+The prediction turned out to be correct (Table~\ref{tab:weak}, Figure~\ref{fig:breakdown} right). Weak-scaling efficiency falls to $0.31$ at $P = 32$. Of the $0.50$\,s increase in wall time, computation accounts for $0.49$\,s. Each rank performs identical work at every $P$, so the 3$\times$ rise in per-rank computation time is memory-bandwidth contention. The jump happens at $P = 4$: with ranks pinned alternately across sockets, $P = 2$ places one rank per socket, and $P = 4$ is the first configuration in which two ranks share a socket's memory controllers. The controlling variable is thus the number of ranks per memory domain.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{rrrrr}
+\toprule
+$P$ & wall (s) & compute (s) & comm (s) & efficiency \\
+\midrule
+1  & 0.218 & 0.215 & 0.001 & 1.00 \\
+2  & 0.229 & 0.222 & 0.003 & 0.95 \\
+4  & 0.326 & 0.321 & 0.007 & 0.67 \\
+8  & 0.382 & 0.372 & 0.020 & 0.57 \\
+16 & 0.461 & 0.450 & 0.029 & 0.47 \\
+32 & 0.714 & 0.703 & 0.046 & 0.31 \\
+\bottomrule
+\end{tabular}
+\caption{Weak scaling, 15{,}625 rows per rank, $d = 200$, one node, medians of three jobs.}
+\label{tab:weak}
+\end{table}
+
+\subsection{Pipelined CG}
+\label{sec:pipelined}
+\paragraph{Prediction.}
+Pipelined CG overlaps the reduction with work that does not depend on its result. In this setting, the only such work is four vector updates on $d$-vectors, about 800 operations at $d = 200$, against a reduction latency of tens of microseconds. We predicted that exposed communication would barely change and that pipelined CG would be slightly slower overall, because of its extra operator application and extra vector updates.
+
+\paragraph{Result.}
+Pipelined CG was slower than standard CG in all 54 paired comparisons (three problem sizes, six rank counts, three jobs), by $0.9\%$ to $8.4\%$ in median wall time (median $3.6\%$). It needed 93 iterations against 91, close to the roughly 3\% increase reported in \cite{ghysels2014}. Overlap does occur: at $n = 50{,}000$, $P = 32$, exposed communication fell from 7\,ms to 5\,ms in all three jobs. However, it is never enough to offset the extra work. The structural reason is that pipelined CG hides a reduction for the \emph{inner products} behind an independent operator application. Here the inner products need no communication, and the only reduction is inside the operator, with every later quantity depending on it.
+And as Section~\ref{sec:breakdown} shows, there was little communication to hide in the first place.
+
+\subsection{Regularization, conditioning and iteration count}
+\label{sec:lambda}
+\paragraph{Prediction.}
+For $n = 20{,}000$, $d = 500$ and $\mathrm{cond} = 10^6$ ($\sigma^2_{\min} = 10^{-6}$), we predicted three regimes: iterations growing like $\sqrt{\kappa(A)}$ for large $\lambda$, a ceiling near $d = 500$ from finite termination, and a plateau for $\lambda \ll \sigma^2_{\min}$, where $\kappa(A)$ stops changing.
+
+\paragraph{Result.}
+Figure~\ref{fig:lambda} shows the results.
+\begin{itemize}[nosep]
+  \item \textbf{$\sqrt{\kappa}$ growth: confirmed.} Iterations grow with slope $0.42$-$0.44$ in $\kappa(A)$ on a log-log scale, slightly below the classical $\tfrac12$. The bound is pessimistic by a factor of 1.6-2.7.
+  \item \textbf{Ceiling at $d$: refuted.} Nothing happens at $d = 500$. At $\lambda = 0$, CG takes 4{,}365 iterations on a 500-dimensional problem, $8.7\times$ the exact-arithmetic limit. This is the finite-precision behavior described by Greenbaum \cite{greenbaum1989}: convergence follows conditioning, not dimension.
+  \item \textbf{Plateau below $\sigma^2_{\min}$: confirmed.} Below $\lambda = 10^{-7}$, iteration counts stay between 4{,}253 and 4{,}376.
+\end{itemize}
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\linewidth]{lambda_sweep_comparison.png}
+  \caption{Unpreconditioned CG iterations ($n = 20{,}000$, $d = 500$, tolerance $10^{-10}$) for two generator condition numbers. Left: against $\kappa(A)$, with a $\sqrt{\kappa}$ reference and the exact-arithmetic limit $d$. Right: against $\lambda$. Each curve levels off at its own $\sigma^2_{\min}$ (dash-dotted lines). $\lambda = 0$ is not shown on the logarithmic axis, its counts equal the plateaus (4{,}365 and 721).}
+  \label{fig:lambda}
+\end{figure}
+
+\paragraph{Conditioning or precision?}
+Both explanations fit the plateau at $\mathrm{cond} = 10^6$: it begins at $\sigma^2_{\min} = 10^{-6}$, but in single precision a term $\lambda p$ smaller than about $6\times10^{-8}\,\|X^\top X p\|$ would also be lost to rounding. We ran a second sweep at $\mathrm{cond} = 10^4$ in order to separate them. We predicted that the plateau would move to $\sigma^2_{\min} = 10^{-4}$, at about 450-800 iterations. It did: the curve reaches 74\% of its plateau of 721 iterations at $\lambda = 10^{-4}$ and is flat below $3\times10^{-6}$, while under the precision explanation it would have stayed on the $\mathrm{cond} = 10^6$ curve until about $10^{-7}$. The solver also runs in double precision throughout. In conclusion, the plateau is a conditioning effect.
+
+At equal $\kappa(A)$ the $\mathrm{cond} = 10^4$ problem needs a few percent more iterations (left panel). A plausible explanation is that eigenvalues of $X^\top X$ below $\lambda$ cluster near $\lambda$ once it is added, and CG treats a tight cluster almost as a single eigenvalue. The $\sqrt{\kappa}$ bound ignores this.
+We have not tested this.
+
+Because each iteration costs one global reduction in our layout, the $336\times$ range of iteration counts across this sweep is a $336\times$ range in communication. Reducing $\kappa$ directly is therefore the most effective way to reduce communication, which motivates preconditioning.
+
+\subsection{Sketch preconditioning}
+\label{sec:precond}
+\paragraph{Gaussian sketch.}
+We predicted that preconditioning would bring iteration counts to roughly 30-55 across the whole $\lambda$ range, as estimated by~\eqref{eq:kappapre}. At $\lambda = 0$, iterations fell from 4{,}380 to 58 ($s = 2d$, $75\times$) and 31 ($s = 4d$, $141\times$), and the plateau heights matched the estimate. Iterations were not constant in $\lambda$, however: they rise from about 10 at $\lambda = 1$, because the $\sqrt{\lambda}\,I$ block in~\eqref{eq:sketchqr} is exact, so for large $\lambda$ the sketch error is negligible. The setup cost, dominated by the dense product $SX$, was 0.46\,s, which made plain CG faster for $\lambda \gtrsim 5\times10^{-3}$.
+
+\paragraph{Sparse sign sketches.}
+Replacing the Gaussian sketch with sparse sign sketches ($s = 2d$, $\zeta \in \{1,2,4\}$) cut setup to 0.025-0.035\,s, about $15\times$ less (Figure~\ref{fig:precond}). We predicted that $\zeta = 2$ and $4$ would match the Gaussian iteration counts and that $\zeta = 1$ would need noticeably more, as the theory suggests. All three matched the Gaussian sketch within two iterations at every $\lambda$. Since iteration counts are a coarse measure, we then compared $\kappa(M^{-1}A)$ directly over 30 independent sketch draws per arm (Table~\ref{tab:sketchq}): every sparse arm is within $1.3$ standard errors of the Gaussian mean, and $\zeta = 1$ is within $0.2\%$. End to end at $\lambda = 0$, sparse preconditioning with $\zeta = 1$ is $59\times$ faster than plain CG, and plain CG is faster only for $\lambda \gtrsim 0.3$.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\linewidth]{precond_sparse.png}
+  \caption{Sketch-preconditioned CG ($n = 20{,}000$, $d = 500$, $\mathrm{cond} = 10^6$, $s = 2d$). Left: iterations. Right: total time (setup plus solve), with each sketch's setup time as a dashed line.}
+  \label{fig:precond}
+\end{figure}
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{lrrrr}
+\toprule
+sketch & mean $\kappa(M^{-1}A)$ & standard error & difference vs.\ Gaussian & in standard errors \\
+\midrule
+Gaussian               & 32.24 & 0.18 & ---              & ---  \\
+sparse, $\zeta = 1$    & 32.29 & 0.20 & $+0.05$ ($+0.2\%$) & 0.19 \\
+sparse, $\zeta = 2$    & 32.51 & 0.22 & $+0.27$ ($+0.8\%$) & 0.94 \\
+sparse, $\zeta = 4$    & 32.66 & 0.25 & $+0.41$ ($+1.3\%$) & 1.34 \\
+\bottomrule
+\end{tabular}
+\caption{Preconditioned condition number over 30 sketch draws per arm ($n = 20{,}000$, $d = 500$, $s = 2d$, $\lambda = 0$). The estimate~\eqref{eq:kappapre} gives 34.}
+\label{tab:sketchq}
+\end{table}
+
+We note that the likely reason $\zeta = 1$ suffices is coherence: worst-case guarantees are driven by matrices whose leverage is concentrated in a few rows, which a one-nonzero sketch can miss, and our test matrices have evenly spread leverage. The supported claim is therefore limited to incoherent problems.
+
+\subsection{Distributed sketch-preconditioned CG}
+\label{sec:distprecond}
+\paragraph{Replicated mode.}
+For $n = 50{,}000$ and $500{,}000$, $d = 500$, $\mathrm{cond} = 10^6$, $\lambda = 0$, $s = 2d$ and $\zeta = 1$, we predicted that the QR and the triangular solves, both replicated on every rank and independent of $P$, would set a floor on strong scaling for the smaller problem. Iterations were 57-58 at every $P$, as designed. At $n = 50{,}000$ the QR and $M^{-1}$ applications reached 44\% of total time at $P = 32$, and total time was lowest at $P = 16$ (227\,ms) and higher at $P = 32$ (256\,ms). Two parts of the prediction failed in an informative way: both replicated costs, which the model treated as constant in $P$, nearly doubled at $P = 32$ (QR from 29 to 56\,ms, $M^{-1}$ from 0.46 to 0.99\,ms per iteration), at both problem sizes.
+
+\paragraph{Diagnosis.}
+Both jumps occur when each socket goes from 8 to 16 ranks. Each rank's $R$ is $500 \times 500$ doubles, 2\,MB: 8 copies per socket fit in the 22.5\,MB L3 cache, 16 copies (32\,MB) do not. The two triangular solves in each $M^{-1}$ application read $R$ twice, and the second read hits L3 only if the copies fit.
+
+\paragraph{Root and shared modes.}
+Root mode removed the QR contention as predicted (QR flat at 28-30\,ms at every $P$) but, as also predicted, did not remove the floor, since every rank still kept a private $R$. Shared mode, which changes only where $R$ is stored, removed it (Figure~\ref{fig:qrmodes}, Table~\ref{tab:qrmodes}): at $P = 32$, $M^{-1}$ fell to 0.71\,ms per iteration, the rise from $P = 16$ to $32$ was $+15\%$, against $+78\%$ in root mode, and total time fell to 208\,ms, 19\% below replicated mode. $P = 32$ was faster than $P = 16$ in all three jobs, the criterion fixed in advance. Ranks on the socket that does not hold the shared copy were no slower (0.697 against 0.700\,ms per iteration), so reading across sockets cost nothing measurable. The operator itself also ran 8\% faster in shared mode at $P = 32$, plausibly because the 16 private copies no longer compete with $X$ for cache and bandwidth, although this was not predicted and has not been tested. A smaller-$d$ control ($d = 300$, where 16 copies of $R$ fit in L3) showed only a 13\% rise in $M^{-1}$ cost at $P = 32$. Both experiments are consistent with an L3 capacity limit, but a single shared copy also reduces memory traffic, so capacity and bandwidth are not fully separated. Hardware counters would be needed. We leave this as future work.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\linewidth]{qr_modes_comparison.png}
+  \caption{Distributed preconditioned CG in three QR modes. Left: total-time speedup relative to replicated mode at $P = 1$. Right: time per $M^{-1}$ application per iteration.}
+  \label{fig:qrmodes}
+\end{figure}
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{lrr}
+\toprule
+configuration & best total time (ms) & at $P$ \\
+\midrule
+replicated QR, private $R$ & 225 & 16 \\
+root QR, private $R$       & 224 & 16 \\
+root QR, shared $R$ per node & 208 & 32 \\
+\bottomrule
+\end{tabular}
+\caption{Best total time (setup plus solve) at $n = 50{,}000$, $d = 500$, medians of three jobs on one node.}
+\label{tab:qrmodes}
+\end{table}
+
+
+\section{Discussion}
+\label{sec:discussion}
+\paragraph{Cost model limitations.}
+The model was right that one reduction of $d$ doubles per iteration is cheap: it never exceeded 6\% of iteration time on one node. It was wrong in two places, both about shared hardware rather than messages. Computation does not scale as $1/P$ once ranks share a socket's memory bandwidth, and work replicated on every rank is not constant in $P$ once its copies exceed the shared cache. On a single node, the limit on this solver is the memory system, and the effective variable is the number of ranks per memory domain.
+
+\paragraph{Predictions and outcomes.}
+Table~\ref{tab:ledger} lists the main predictions, each recorded in \code{docs/design.md} before the measurement. The refuted predictions were the most informative: each one pointed suggested a specific cause (finite-precision CG, the coherence of the test matrices, cache contention among replicated copies, etc.) that the model had left out.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{p{0.52\linewidth}p{0.13\linewidth}p{0.25\linewidth}}
+\toprule
+prediction & outcome & what it showed \\
+\midrule
+Pipelined CG no faster in this layout & confirmed & 54 of 54 comparisons slower \\
+Weak scaling degrades in compute, not communication & confirmed & bandwidth per memory domain \\
+Iterations grow like $\sqrt{\kappa(A)}$ & confirmed & slope 0.42-0.44 \\
+Iterations capped near $d$ & refuted & finite-precision CG \\
+Plateau below $\sigma^2_{\min}$, moving with cond & confirmed & conditioning, not precision \\
+Gaussian preconditioning: 30-55 iterations at all $\lambda$ & partly & exact $\sqrt{\lambda}I$ block \\
+Sparse sketches cut setup below 0.1\,s & confirmed & $15\times$ cheaper \\
+$\zeta = 1$ worse than Gaussian & refuted & incoherent test matrices \\
+$\zeta = 1$ within 2 standard errors over 30 draws & confirmed & $0.2\%$ difference \\
+Replicated QR and solves set a floor & confirmed & best at $P = 16$ \\
+Replicated costs constant in $P$ & refuted & shared-cache contention \\
+Root QR flattens QR time but keeps the floor & confirmed & remaining cost is $M^{-1}$ \\
+Shared $R$ removes the floor & confirmed & best at $P = 32$ \\
+\bottomrule
+\end{tabular}
+\caption{Main predictions and outcomes. Full predictions and results are in \code{docs/design.md}.}
+\label{tab:ledger}
+\end{table}
+
+
+\section{Limitations and future work}
+\label{sec:limitations}
+\begin{itemize}[nosep]
+  \item \textbf{Mostly single-node.} Communication was never the bottleneck on one node. Across many nodes, with inter-node latency, the reduction may matter more. A multi-node weak-scaling study at a fixed number of ranks per node is the natural next step.
+  \item \textbf{Synthetic, incoherent data.} All test matrices have evenly spread leverage. Coherent matrices are the case where sparse sketches with $\zeta = 1$ are expected to fail, and are untested.
+  \item \textbf{Cache capacity versus bandwidth.} Separating the two explanations for the replicated-cost jump would need hardware counters for last-level cache misses.
+  \item \textbf{Adaptive sketch size.} For ridge regression, the sketch size can scale with the statistical dimension $\sum_i \sigma_i^2/(\sigma_i^2 + \lambda)$ rather than $d$ \cite{avron2017}. In the distributed setting this would shrink exactly the replicated $O(sd^2)$ setup work and the $s \cdot d$ reduction.
+  \item \textbf{Partitioning features.} For $d$ comparable to $n$, a two-dimensional partition would distribute the $d$-vectors as well, making the inner products require reductions and changing the communication structure.
+  \item \textbf{GPU acceleration.} The MPI and CUDA hybrid extension remains as follow-up work.
+\end{itemize}
+
+
+\section{Conclusion}
+We built and verified a matrix-free, distributed CG solver for ridge regression and measured its scaling on Hopper. We started by asking the question of when communication becomes the limiting factor. However, on one node, it never did: communication stayed below 6\% of iteration time, and scaling was limited by shared memory bandwidth, as the two-node and weak-scaling experiments confirmed.
+
+Pipelined CG consequently gave no benefit. Reducing the iteration count instead, with a sparse sketch preconditioner, cut iterations $77\times$ at $\lambda = 0$ with a single nonzero per sketch column. Distributing that preconditioner exposed the same theme once again: work replicated on every rank competes for shared cache, and sharing one copy of the factor per node removed the resulting scaling floor.
+
+\paragraph{Reproducibility.}
+All code, scripts, raw results (\code{results/final/}), figures and the prediction log (\code{docs/design.md}) are in the repository \url{https://github.com/daviddavilad/parallel-cg-ridge}. The README lists the commands that reproduce each experiment and figure.
+
+\paragraph{Acknowledgements.}
+\begin{itemize}
+    \item I would like to thank Professor Jacob Schroder for his feedback and help during office hours, particularly on his suggestion to implement sketching algorithms, and on testing whether the iteration plateau came from precision or conditioning.
+    \item I would like to thank the UNM Center for Advanced Research Computing, supported in part by the National Science Foundation, for providing the high performance computing resources used in this work.
+\end{itemize}
+
+\begin{thebibliography}{99}
+\small
+\bibitem{avron2010}
+H.~Avron, P.~Maymounkov, and S.~Toledo.
+Blendenpik: Supercharging LAPACK's least-squares solver.
+\emph{SIAM J. Sci. Comput.}, 32(3):1217--1236, 2010.
+
+\bibitem{avron2017}
+H.~Avron, K.~L. Clarkson, and D.~P. Woodruff.
+Sharper bounds for regularized data fitting.
+In \emph{APPROX/RANDOM}, 2017.
+
+\bibitem{chronopoulos1989}
+A.~T. Chronopoulos and C.~W. Gear.
+s-step iterative methods for symmetric linear systems.
+\emph{J. Comput. Appl. Math.}, 25(2):153--168, 1989.
+
+\bibitem{clarkson2017}
+K.~L. Clarkson and D.~P. Woodruff.
+Low-rank approximation and regression in input sparsity time.
+\emph{J. ACM}, 63(6):54, 2017.
+
+\bibitem{cools2019}
+S.~Cools, J.~Cornelis, and W.~Vanroose.
+Numerically stable recurrence relations for the communication hiding pipelined conjugate gradient method.
+\emph{IEEE Trans. Parallel Distrib. Syst.}, 30(11):2507--2522, 2019.
+
+\bibitem{ghysels2014}
+P.~Ghysels and W.~Vanroose.
+Hiding global synchronization latency in the preconditioned conjugate gradient algorithm.
+\emph{Parallel Comput.}, 40(7):224--238, 2014.
+
+\bibitem{greenbaum1989}
+A.~Greenbaum.
+Behavior of slightly perturbed Lanczos and conjugate-gradient recurrences.
+\emph{Linear Algebra Appl.}, 113:7--63, 1989.
+
+\bibitem{hestenes1952}
+M.~R. Hestenes and E.~Stiefel.
+Methods of conjugate gradients for solving linear systems.
+\emph{J. Res. Nat. Bur. Standards}, 49(6):409--436, 1952.
+
+\bibitem{hoerl1970}
+A.~E. Hoerl and R.~W. Kennard.
+Ridge regression: Biased estimation for nonorthogonal problems.
+\emph{Technometrics}, 12(1):55--67, 1970.
+
+\bibitem{meng2014}
+X.~Meng, M.~A. Saunders, and M.~W. Mahoney.
+LSRN: A parallel iterative solver for strongly over- or underdetermined systems.
+\emph{SIAM J. Sci. Comput.}, 36(2):C95--C118, 2014.
+
+\bibitem{nelson2013}
+J.~Nelson and H.~L. Nguyen.
+OSNAP: Faster numerical linear algebra algorithms via sparser subspace embeddings.
+In \emph{Proc. IEEE FOCS}, 2013.
+
+\bibitem{rokhlin2008}
+V.~Rokhlin and M.~Tygert.
+A fast randomized algorithm for overdetermined linear least-squares regression.
+\emph{Proc. Natl. Acad. Sci. USA}, 105(36):13212--13217, 2008.
+
+\bibitem{saad2003}
+Y.~Saad.
+\emph{Iterative Methods for Sparse Linear Systems}, 2nd ed.
+SIAM, 2003.
+
+\end{thebibliography}
+
+\end{document}
