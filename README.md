@@ -1,7 +1,7 @@
 # Parallel Matrix-Free Conjugate Gradient for Large-Scale Ridge Regression
 
 ![Python](https://img.shields.io/badge/python-3.12%2B-blue)
-![MPI](https://img.shields.io/badge/MPI-mpi4py%20%2B%20Open%20MPI-informational)
+![MPI](https://img.shields.io/badge/MPI-Open_MPI-blue)
 
 A matrix-free, distributed-memory conjugate gradient (CG) solver for ridge regression, with strong- and weak-scaling studies on UNM CARC's Hopper cluster, a comparison against pipelined CG, and sketch-based preconditioning.
 
@@ -26,14 +26,14 @@ As the number of MPI ranks grows, when does the per-iteration global reduction b
 
 Ridge regression minimizes $\lVert Xw - y\rVert^2 + \lambda \lVert w\rVert^2$, which leads to the SPD system
 
-$$
-(X^\top X + \lambda I)\, w = X^\top y.
-$$
+```math
+(X^\top X + \lambda I)\, w = X^\top y
+```
 
 - **Matrix-free operator.** $X^\top X$ is never formed. Each iteration applies $Ap = X^\top(Xp) + \lambda p$ at $O(nd)$ cost.
 - **Distribution.** $X$ is partitioned by rows and the $d$-vectors are replicated, so the CG inner products are local and the only communication is one `Allreduce` of $d$ doubles per iteration, inside the operator.
 - **Pipelined CG.** Ghysels & Vanroose (2014), Algorithm 3, with a non-blocking `Iallreduce`.
-- **Sketch-and-precondition.** $M = R^\top R$ from the QR of $[SX;\ \sqrt{\lambda}\, I]$, with a Gaussian sketch (entries $\mathcal{N}(0, 1/s)$) or a sparse sign sketch ($\zeta$ nonzeros per column, each $\pm 1/\sqrt{\zeta}$, in distinct rows).
+- **Sketch-and-precondition.** $`M = R^\top R`$ from the QR of $`[SX;\ \sqrt{\lambda}\, I]`$, with a Gaussian sketch (entries $`\mathcal{N}(0, 1/s)`$) or a sparse sign sketch ($\zeta$ nonzeros per column, each $\pm 1/\sqrt{\zeta}$, in distinct rows).
 - **Distributed preconditioner.** $`SX = \sum_r S_r X_r`$ assembled with one reduction. $R$ obtained in one of three modes: replicated (every rank factors), root (rank 0 factors and broadcasts), or shared (one copy per node in an MPI shared-memory window).
 
 ## Repository layout
