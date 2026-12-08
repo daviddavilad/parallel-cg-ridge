@@ -1,0 +1,307 @@
+\documentclass[aspectratio=169,11pt]{beamer}
+
+\usetheme{Madrid}
+\usecolortheme{default}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{caption}[numbered]
+
+\usepackage{amsmath, amssymb}
+\usepackage{booktabs}
+\usepackage{appendixnumberbeamer}
+\usepackage{tikz}
+\usetikzlibrary{positioning, arrows.meta, calc}
+
+\graphicspath{{../figures/}}
+
+% Prediction badges
+\newcommand{\confirmed}[1]{\colorbox{green!18}{\small\textbf{Predicted:} #1 \;$\rightarrow$\; \textbf{confirmed}}}
+\newcommand{\refuted}[1]{\colorbox{red!15}{\small\textbf{Predicted:} #1 \;$\rightarrow$\; \textbf{refuted}}}
+
+\title[Parallel Matrix-Free CG for Ridge Regression]{Parallel Matrix-Free Conjugate Gradient\\for Large-Scale Ridge Regression}
+\author[David D\'avila]{David D\'avila}
+\institute[UNM]{MATH/CS 471, University of New Mexico}
+\date[Dec 2026]{December 8, 2026}
+
+\begin{document}
+
+% ---------------------------------------------------------------------
+\begin{frame}
+  \titlepage
+  \centering\small
+  \texttt{github.com/daviddavilad/parallel-cg-ridge}
+\end{frame}
+
+% ---------------------------------------------------------------------
+\begin{frame}{Ridge regression as a linear system}
+  \begin{itemize}
+    \item Ridge regression: $\displaystyle \min_w \;\|Xw - y\|_2^2 + \lambda\|w\|_2^2$, \quad $X \in \mathbb{R}^{n\times d}$, \; $n \gg d$
+    \item Its minimizer solves the symmetric positive definite system
+      \[
+        (X^\top X + \lambda I)\, w = X^\top y
+      \]
+    \item SPD $\Rightarrow$ \textbf{conjugate gradient} (CG) is the natural solver
+    \item \textbf{Matrix-free:} never form $X^\top X$, apply
+      \[
+        A p = X^\top (X p) + \lambda p \qquad O(nd)\text{ per iteration}
+      \]
+  \end{itemize}
+\end{frame}
+
+% ---------------------------------------------------------------------
+\begin{frame}{Does communication limit scaling?}
+  \begin{block}{Research question}
+    As the number of MPI processes grows, when does communication become the main limiting factor for performance, and can pipelined CG improve strong scaling?
+  \end{block}
+  \vspace{0.5em}
+  \begin{itemize}
+    \item Every CG iteration needs a \textbf{global sum} across all ranks
+    \item Global synchronization is the classic barrier to scaling Krylov methods
+    \item Pipelined CG (Ghysels \& Vanroose, 2014) hides that latency behind computation
+  \end{itemize}
+\end{frame}
+
+% ---------------------------------------------------------------------
+\begin{frame}{Row distribution, one reduction per iteration}
+  \begin{columns}[T]
+    \begin{column}{0.52\textwidth}
+      \centering
+      \begin{tikzpicture}[
+          blk/.style={draw, minimum width=1.6cm, minimum height=0.55cm, font=\small},
+          vec/.style={draw, fill=blue!10, minimum width=0.5cm, minimum height=0.55cm, font=\scriptsize}]
+        \node[blk, fill=orange!25] (x0) {$X_0$};
+        \node[blk, fill=orange!25, below=0.12cm of x0] (x1) {$X_1$};
+        \node[blk, fill=orange!25, below=0.12cm of x1] (x2) {$\vdots$};
+        \node[blk, fill=orange!25, below=0.12cm of x2] (x3) {$X_{P-1}$};
+        \node[left=0.15cm of x0, font=\scriptsize] {rank 0};
+        \node[left=0.15cm of x1, font=\scriptsize] {rank 1};
+        \node[left=0.15cm of x3, font=\scriptsize] {rank $P{-}1$};
+        \node[vec, right=0.35cm of x0] (p0) {$p$};
+        \node[right=0.1cm of p0, font=\scriptsize] {$\to\; q_0 = X_0^\top X_0 p$};
+        \node[vec, right=0.35cm of x1] (p1) {$p$};
+        \node[right=0.1cm of p1, font=\scriptsize] {$\to\; q_1 = X_1^\top X_1 p$};
+        \node[vec, right=0.35cm of x3] (p3) {$p$};
+        \node[right=0.1cm of p3, font=\scriptsize] {$\to\; q_{P-1} = X_{P-1}^\top X_{P-1} p$};
+        \node[draw, rounded corners, fill=red!12, font=\small, below=0.45cm of x3, xshift=1.3cm] (ar)
+          {\texttt{Allreduce}: \; $Ap = \sum_r q_r + \lambda p$};
+      \end{tikzpicture}
+    \end{column}
+    \begin{column}{0.46\textwidth}
+      \begin{itemize}
+        \item $X$ split by \textbf{rows}, $d$-vectors \textbf{replicated}
+        \item Dot products: \textbf{no communication}
+        \item One \texttt{Allreduce} of $d$ doubles per iteration, \textbf{inside the operator}
+      \end{itemize}
+      \vspace{0.4em}
+      \textbf{Protocol} \small
+      \begin{itemize}
+        \item CARC Hopper: $2\times16$-core Xeon, 22.5\,MB L3 per socket
+        \item 1 BLAS thread per rank, ranks pinned to cores
+        \item 3 independent jobs, medians
+        \item \textbf{Prediction committed before every run}
+      \end{itemize}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% ---------------------------------------------------------------------
+\begin{frame}{Prediction: a cost model}
+  \[
+    T_{\text{iter}}(P) \;\approx\; \underbrace{\gamma\,\frac{4nd}{P}}_{\text{compute}} \;+\; \underbrace{(\alpha + 8\beta d)\log_2 P}_{\text{\texttt{Allreduce}}}
+  \]
+  \begin{itemize}
+    \item Compute shrinks as $1/P$, the reduction grows as $\log P$
+    \item[$\Rightarrow$] Predicted a \textbf{U-shaped} runtime: communication takes over at some $P$
+    \item[$\Rightarrow$] Proposal hypothesis: beyond that point, \textbf{pipelined CG should help}
+  \end{itemize}
+  \vspace{0.6em}
+  \centering
+  Each experiment had a specific, written prediction.\\
+  The next slides show which ones held.
+\end{frame}
+
+% ---------------------------------------------------------------------
+\begin{frame}{Result: communication never exceeds 6\%}
+  \centering
+  \includegraphics[width=0.82\textwidth]{breakdown.png}
+  \vspace{-0.3em}
+  \begin{columns}[T]
+    \begin{column}{0.48\textwidth}\small
+      \begin{itemize}
+        \item No U-shape: strong speedup \textbf{15.3$\times$} at $P = 32$
+        \item Weak scaling: compute per rank \textbf{triples} at constant work
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.48\textwidth}\small
+      \begin{itemize}
+        \item Same 32 ranks on \textbf{2 nodes: 35\% faster}
+        \item[$\Rightarrow$] The limit is \textbf{memory bandwidth}, not messages
+      \end{itemize}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% ---------------------------------------------------------------------
+\begin{frame}{Result: pipelined CG never helps here}
+  \begin{itemize}
+    \item Slower than standard CG in \textbf{54 of 54} paired comparisons (median $+3.6\%$)
+    \item 93 vs.\ 91 iterations, plus one extra operator application
+    \item Overlap does occur (exposed comm.\ 7\,ms $\to$ 5\,ms), but never pays for the extra work
+  \end{itemize}
+  \vspace{0.5em}
+  \begin{block}{Why}
+    Pipelined CG hides the reduction for the \emph{dot products}.\\
+    Here the dot products need no communication, and the only reduction is inside the operator,
+    with everything after it depending on its result.\\
+    And there was almost no communication to hide.
+  \end{block}
+  \vspace{0.4em}
+  \centering\confirmed{no gain in this layout}
+\end{frame}
+
+% ---------------------------------------------------------------------
+\begin{frame}{Result: conditioning, not dimension, sets the iteration count}
+  \centering
+  \includegraphics[width=0.86\textwidth]{lambda_sweep_comparison.png}
+  \begin{itemize}\small
+    \item Iterations $\propto \kappa(A)^{0.43}$, and at $\lambda = 0$: \textbf{4,365 iterations for $d = 500$} (finite-precision CG)
+    \item Plateau moves with $\sigma^2_{\min}$ $\Rightarrow$ conditioning, not precision
+    \item \textbf{Iterations = reductions}: cutting iterations cuts communication
+  \end{itemize}
+\end{frame}
+
+% ---------------------------------------------------------------------
+\begin{frame}{Result: sketch preconditioning}
+  \centering
+  \includegraphics[width=0.84\textwidth]{precond_sparse.png}
+  \vspace{-0.2em}
+  \begin{columns}[T]
+    \begin{column}{0.5\textwidth}\small
+      $M = R^\top R$ from the QR of $\begin{bmatrix} SX \\ \sqrt{\lambda}\, I \end{bmatrix}$\\
+      Sparse sign sketch: $\zeta$ nonzeros $\pm 1/\sqrt{\zeta}$ per column, $s = 2d$
+    \end{column}
+    \begin{column}{0.46\textwidth}\small
+      \begin{itemize}
+        \item \textbf{77$\times$ fewer iterations} at $\lambda = 0$
+        \item $\zeta = 1$ matches Gaussian within \textbf{0.2\%} in $\kappa(M^{-1}A)$, with \textbf{15$\times$ cheaper} setup
+      \end{itemize}
+    \end{column}
+  \end{columns}
+  \vspace{0.2em}
+  \refuted{$\zeta = 1$ worse than Gaussian}
+\end{frame}
+
+% ---------------------------------------------------------------------
+\begin{frame}{Result: replicated work sets a floor, sharing removes it}
+  \centering
+  \includegraphics[width=0.8\textwidth]{qr_modes_comparison.png}
+  \begin{columns}[T]
+    \begin{column}{0.32\textwidth}\small
+      \textbf{Diagnose}\\
+      QR and $M^{-1}$ cost double at $P = 32$, best time at $P = 16$
+    \end{column}
+    \begin{column}{0.32\textwidth}\small
+      \textbf{Predict}\\
+      16 copies of $R$ (2\,MB each) overflow the 22.5\,MB L3
+    \end{column}
+    \begin{column}{0.32\textwidth}\small
+      \textbf{Fix}\\
+      One shared $R$ per node: best now at $P = 32$, \textbf{19\% faster}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% ---------------------------------------------------------------------
+\begin{frame}{Conclusions}
+  \begin{block}{Answer to the research question}
+    On one node, communication was \textbf{never} the limit (at most 6\%).
+    The limit is \textbf{shared hardware}: memory bandwidth, and shared cache.
+  \end{block}
+  \begin{itemize}
+    \item Pipelined CG: no benefit when there is little communication to hide
+    \item Fewer iterations beat hiding latency: sparse sketch, $77\times$ fewer reductions
+    \item Work replicated on every rank is not free
+  \end{itemize}
+  \vspace{0.4em}
+  \textbf{Future work:} multi-node runs \;$\cdot$\; coherent test matrices \;$\cdot$\; $\lambda$-adaptive sketch size \;$\cdot$\; GPU
+\end{frame}
+
+% =====================================================================
+\appendix
+\begin{frame}
+  \centering\Large Appendix\\[0.4em]\normalsize Supporting data for questions
+\end{frame}
+
+\begin{frame}{Appendix A: distributed correctness}
+  \centering\small
+  \begin{tabular}{rcccc}
+    \toprule
+    $P$ & iterations & dist.\ vs serial & split vs dist. & pipelined vs dist. \\
+    \midrule
+    1 & 20 & 0                   & 0 & $9.0\times10^{-13}$ \\
+    2 & 20 & $2.1\times10^{-12}$ & 0 & $5.5\times10^{-13}$ \\
+    3 & 20 & $7.4\times10^{-13}$ & 0 & $3.7\times10^{-13}$ \\
+    4 & 20 & $1.2\times10^{-12}$ & 0 & $1.1\times10^{-12}$ \\
+    8 & 20 & $1.2\times10^{-12}$ & 0 & $7.4\times10^{-13}$ \\
+    \bottomrule
+  \end{tabular}\\[0.6em]
+  Relative solution differences, $n = 500$, $d = 20$, tolerance $10^{-10}$.\\
+  Distributed preconditioner matches serial to $1.4\times10^{-15}$.
+\end{frame}
+
+\begin{frame}{Appendix B: rank placement}
+  \begin{itemize}
+    \item Without pinning: \textbf{bimodal} timings at $P = 8$ and $16$
+    \item Uneven split across the two sockets $\Rightarrow$ crowded socket has less bandwidth per rank
+    \item \texttt{srun --cpu-bind} had no effect, so ranks were pinned with \texttt{os.sched\_setaffinity}
+    \item Cores alternate between sockets $\Rightarrow$ rank $r \to$ core $r$ balances any $P$
+    \item After pinning: per-rank compute within 6\%, runs agree within 2\%
+  \end{itemize}
+\end{frame}
+
+\begin{frame}{Appendix C: conditioning or precision?}
+  \begin{itemize}
+    \item At $\mathrm{cond} = 10^6$, both explanations put the plateau near $\lambda \approx 10^{-7}$
+    \item Rerun at $\mathrm{cond} = 10^4$ separates them
+    \item Predicted: plateau moves to $\sigma^2_{\min} = 10^{-4}$, at 450--800 iterations
+    \item Measured: 74\% of plateau (721) at $\lambda = 10^{-4}$, flat below $3\times10^{-6}$
+    \item Solver runs in double precision throughout $\Rightarrow$ \textbf{conditioning}
+  \end{itemize}
+\end{frame}
+
+\begin{frame}{Appendix D: sketch quality over 30 draws}
+  \centering\small
+  \begin{tabular}{lrrr}
+    \toprule
+    sketch & mean $\kappa(M^{-1}A)$ & vs.\ Gaussian & in std.\ errors \\
+    \midrule
+    Gaussian            & 32.24 & ---              & ---  \\
+    sparse, $\zeta = 1$ & 32.29 & $+0.2\%$ & 0.19 \\
+    sparse, $\zeta = 2$ & 32.51 & $+0.8\%$ & 0.94 \\
+    sparse, $\zeta = 4$ & 32.66 & $+1.3\%$ & 1.34 \\
+    \bottomrule
+  \end{tabular}\\[0.6em]
+  $n = 20{,}000$, $d = 500$, $s = 2d$, $\lambda = 0$. Estimate: $\left(\frac{1+\sqrt{d/s}}{1-\sqrt{d/s}}\right)^2 \approx 34$.\\
+  Test matrices are incoherent: the favorable case for sparse sketches.
+\end{frame}
+
+\begin{frame}{Appendix E: predictions and outcomes}
+  \centering\scriptsize
+  \begin{tabular}{p{0.5\linewidth}p{0.12\linewidth}p{0.27\linewidth}}
+    \toprule
+    prediction & outcome & what it showed \\
+    \midrule
+    Pipelined CG no faster in this layout & confirmed & 54 of 54 slower \\
+    Weak scaling degrades in compute, not comm. & confirmed & bandwidth per memory domain \\
+    Iterations grow like $\sqrt{\kappa(A)}$ & confirmed & slope 0.42--0.44 \\
+    Iterations capped near $d$ & refuted & finite-precision CG \\
+    Plateau below $\sigma^2_{\min}$, moving with cond & confirmed & conditioning, not precision \\
+    $\zeta = 1$ worse than Gaussian & refuted & incoherent test matrices \\
+    Replicated QR and solves set a floor & confirmed & best at $P = 16$ \\
+    Replicated costs constant in $P$ & refuted & shared-cache contention \\
+    Root QR flattens QR but keeps the floor & confirmed & remaining cost is $M^{-1}$ \\
+    Shared $R$ removes the floor & confirmed & best at $P = 32$ \\
+    \bottomrule
+  \end{tabular}
+\end{frame}
+
+\end{document}
